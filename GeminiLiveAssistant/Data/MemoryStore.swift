@@ -34,6 +34,25 @@ final class MemoryStore {
             ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.memoryFileURL = dir.appendingPathComponent("gemini_live_memory.json")
+        _ = consumeImportedApiKeyIfPresent()
+    }
+
+    /// 檢查 Documents/import_api_key.txt 是否存在（供開發期 devicectl 安全匯入金鑰），讀取寫入 UserDefaults 後立即刪除暫存檔
+    @discardableResult
+    func consumeImportedApiKeyIfPresent() -> String? {
+        guard let docDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let seedURL = docDir.appendingPathComponent("import_api_key.txt")
+        guard FileManager.default.fileExists(atPath: seedURL.path),
+              let raw = try? String(contentsOf: seedURL, encoding: .utf8) else {
+            return nil
+        }
+        try? FileManager.default.removeItem(at: seedURL)
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        saveApiKey(clean)
+        return clean
     }
 
     // MARK: - API Key 與偏好設定

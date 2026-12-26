@@ -10,7 +10,9 @@ struct GeminiLiveAssistantApp: App {
         WindowGroup {
             MainScreen(viewModel: viewModel)
                 .onChange(of: scenePhase) { newPhase in
-                    if newPhase == .inactive || newPhase == .background {
+                    if newPhase == .active {
+                        viewModel.onAppForegrounded()
+                    } else if newPhase == .inactive || newPhase == .background {
                         // 當使用者切換至背景或準備向上滑掉 App 時，立即將對話紀錄同步寫入本機
                         viewModel.onAppBackgroundedOrTerminating()
                     }

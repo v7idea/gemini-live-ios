@@ -277,6 +277,17 @@ final class MainViewModel: ObservableObject {
         persistCurrentStateSync()
     }
 
+    func onAppForegrounded() {
+        if let importedKey = memoryStore.consumeImportedApiKeyIfPresent() {
+            apiKey = importedKey
+            isSettingsExpanded = false
+            if connectionState == .idle {
+                statusText = "已匯入 API Key，按下「開始」開啟即時語音與鏡頭對話"
+                errorText = nil
+            }
+        }
+    }
+
     // MARK: - WebSocket 事件處理
 
     fileprivate func handleSessionReady(resumedWithHandle: Bool) {

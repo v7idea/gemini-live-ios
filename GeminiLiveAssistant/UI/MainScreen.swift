@@ -231,6 +231,29 @@ struct MainScreen: View {
                     .foregroundStyle(viewModel.errorText != nil ? Color.red : Color.primary)
                     .lineLimit(3)
 
+                if viewModel.connectionState == .active {
+                    HStack(spacing: 6) {
+                        Image(systemName: "waveform")
+                            .font(.caption2)
+                            .foregroundStyle(Color(red: 0.11, green: 0.53, blue: 0.25))
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(Color(.tertiarySystemFill))
+                                Capsule()
+                                    .fill(Color(red: 0.11, green: 0.53, blue: 0.25))
+                                    .frame(width: max(6, geo.size.width * CGFloat(viewModel.micInputLevel)))
+                                    .animation(.easeOut(duration: 0.12), value: viewModel.micInputLevel)
+                            }
+                        }
+                        .frame(height: 6)
+
+                        Text("收音:\(viewModel.sentAudioPackets) 回覆:\(viewModel.receivedAudioPackets)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
                 if let latestFact = viewModel.longTermFacts.last {
                     Text("最新記憶：\(latestFact)")
                         .font(.caption2)

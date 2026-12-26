@@ -51,6 +51,8 @@ final class FrontCameraManager: NSObject, ObservableObject, AVCaptureVideoDataOu
         captureSession.beginConfiguration()
         defer { captureSession.commitConfiguration() }
 
+        // 關鍵：禁止 AVCaptureSession 自動重設 AVAudioSession，避免干擾 AVAudioEngine 收播音
+        captureSession.automaticallyConfiguresApplicationAudioSession = false
         captureSession.sessionPreset = .vga640x480
 
         // 優先選擇前置鏡頭（Front Camera），若無則退回後鏡頭

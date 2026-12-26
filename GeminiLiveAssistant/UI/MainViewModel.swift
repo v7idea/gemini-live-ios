@@ -19,6 +19,9 @@ final class MainViewModel: ObservableObject {
     @Published var isSettingsExpanded: Bool = true
     @Published var hasCameraPermission: Bool = false
     @Published var hasMicPermission: Bool = false
+    @Published var micInputLevel: Float = 0.0
+    @Published var sentAudioPackets: Int = 0
+    @Published var receivedAudioPackets: Int = 0
 
     /// 只要已點擊「開始」（連線中、對話中或自動續傳重連中），主按鈕一律顯示「關閉」；
     /// 按下「關閉」回到 .idle 後，按鈕變回「開始」。
@@ -196,6 +199,8 @@ final class MainViewModel: ObservableObject {
 
         memoryStore.saveApiKey(trimmedKey)
         connectionState = .connecting
+        sentAudioPackets = 0
+        receivedAudioPackets = 0
         statusText = "正在連線至 Gemini Live..."
         errorText = nil
         isSettingsExpanded = false
@@ -237,6 +242,7 @@ final class MainViewModel: ObservableObject {
 
         let validHandleNow = (memoryStore.getValidResumptionHandle() != nil)
         connectionState = .idle
+        micInputLevel = 0.0
         hasValidHandle = validHandleNow
         errorText = errorMessage
 
@@ -307,8 +313,16 @@ final class MainViewModel: ObservableObject {
 
         let client = liveClient
         audioEngine.start(
-            onMicPcmBase64: { chunk in
+            onMicPcmBase64: { [weak self] chunk in
                 client.sendAudioChunk(chunk)
+                Task { @MainActor [weak self] in
+                    self?.sentAudioPackets += 1
+                }
+            },
+            onMicLevel: { [weak self] level in
+                Task { @MainActor [weak self] in
+                    self?.micInputLevel = level
+                }
             },
             onError: { [weak self] errMsg in
                 Task { @MainActor [weak self] in
@@ -319,6 +333,7 @@ final class MainViewModel: ObservableObject {
     }
 
     fileprivate func handleAudioChunk(_ pcm24kBase64: String) {
+        receivedAudioPackets += 1
         audioEngine.enqueueOutputPcmBase64(pcm24kBase64)
     }
 

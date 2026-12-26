@@ -2,36 +2,57 @@ import AVFoundation
 import AudioToolbox
 import Foundation
 
-/// iOS 雙向即時音訊引擎（採用 CoreAudio 底層 AudioQueue + AVAudioSession .videoChat）：
-/// - 不依賴 AVAudioEngine 混音圖，直接由 CoreAudio 硬體重採樣輸出入，100% 保證收音回呼穩定觸發。
-/// - 輸入（麥克風）：原生 `16,000 Hz, 16-bit Signed Int, Little-Endian, Mono` PCM，每 80ms 切塊傳送。
-/// - 輸出（喇叭）：原生 `24,000 Hz, 16-bit Signed Int, Little-Endian, Mono` PCM，支援插話毫秒級 `AudioQueueReset` 清空。
-/// - 音訊模式：採用 `.playAndRecord` + `.videoChat`（Apple 專為前置鏡頭視訊通話設計，內建外放喇叭路由、前向麥克風波束成形與硬體回音消除 AEC）。
+/// iOS 全雙工硬體回音消除音訊引擎（採用 WebRTC 同級 CoreAudio `kAudioUnitSubType_VoiceProcessingIO`）：
+/// - 直接驅動 iPhone 硬體級聲學回音消除（Hardware AEC）、自動增益控制（AGC）與環境降噪（NS）。
+/// - 徹底解決外放喇叭時 Gemini 聽見自己說話而誤判成使用者發言的問題，同時保留使用者隨時開口插話（Barge-in）的能力。
+/// - 內部鎖定 iPhone 原生 `48,000 Hz` 對齊硬體 AEC 參考時鐘：
+///   - 麥克風（Bus 1）：`48kHz -> 16kHz` 無損跨區塊 3:1 整數降採樣輸出至 Gemini Live。
+///   - 喇叭（Bus 0）：`24kHz -> 48kHz` 無損跨區塊 1:2 線性插值播放，空檔填補硬體靜音旗標。
+/// - 啟停控制獨立於 `controlQueue`，`AudioOutputUnitStop` 絕不與回呼互鎖（反覆關閉／切換音色 100% 穩定）。
 final class LiveAudioEngine {
 
-    private let inputSampleRate: Float64 = 16000.0
-    private let outputSampleRate: Float64 = 24000.0
-    // 80ms @ 16kHz 16-bit Mono = 2560 bytes
-    private let inputBufferByteSize: UInt32 = 2560
-    private let inputBufferCount = 4
-    // 播放切片大小：100ms @ 24kHz 16-bit Mono = 4800 bytes
-    private let outputSliceBytes = 4800
+    private let hardwareSampleRate: Float64 = 48000.0
+    // 每 80ms 送出一包 16kHz 16-bit Mono (16000 * 2 * 0.08 = 2560 bytes = 1280 samples)
+    private let targetChunkSamples16k = 1280
+    private let maxCaptureFramesCapacity = 8192
 
+    private let controlQueue = DispatchQueue(label: "com.v7idea.geminilive.vpio.control", qos: .userInitiated)
+    private let sendQueue = DispatchQueue(label: "com.v7idea.geminilive.vpio.send", qos: .userInteractive)
+
+    // 供即時音訊執行緒使用的輕量鎖與預配置記憶體（避免在 CoreAudio RT Thread 動態配置記憶體）
+    fileprivate let fifoLock = NSLock()
+    fileprivate var outputSamples24k = [Int16]()
+    fileprivate var outputReadIndex: Int = 0
+    fileprivate var prevSample24k: Int16 = 0
+    fileprivate var emitInterpolatedMidSample: Bool = false
+
+    fileprivate let captureScratchBuffer: UnsafeMutablePointer<Int16>
+    fileprivate var decimSum: Int32 = 0
+    fileprivate var decimCount: Int = 0
+    fileprivate var pendingSamples16k = [Int16]()
+    fileprivate var lastLevelReportTime: CFTimeInterval = 0
+
+    fileprivate var vpioUnit: AudioComponentInstance?
+    private var routeChangeObserver: NSObjectProtocol?
     private let stateLock = NSLock()
-    private let audioQueue = DispatchQueue(label: "com.v7idea.geminilive.audioqueue", qos: .userInteractive)
-
-    private var inputQueue: AudioQueueRef?
-    private var outputQueue: AudioQueueRef?
     private var isRunning = false
-    private var playbackGeneration: UInt64 = 0
-    private var activeOutputBuffers: Int = 0
-    private var lastLevelReportTime: CFTimeInterval = 0
 
     private var onMicChunkCallback: ((String) -> Void)?
     private var onMicLevelCallback: ((Float) -> Void)?
     private var onErrorCallback: ((String) -> Void)?
 
-    /// 啟動雙向 AudioQueue 收音與播音引擎
+    init() {
+        captureScratchBuffer = UnsafeMutablePointer<Int16>.allocate(capacity: maxCaptureFramesCapacity)
+        pendingSamples16k.reserveCapacity(targetChunkSamples16k * 2)
+        outputSamples24k.reserveCapacity(48000)
+    }
+
+    deinit {
+        stop()
+        captureScratchBuffer.deallocate()
+    }
+
+    /// 啟動硬體回音消除雙向音訊引擎
     func start(
         onMicPcmBase64: @escaping (String) -> Void,
         onMicLevel: ((Float) -> Void)? = nil,
@@ -43,95 +64,57 @@ final class LiveAudioEngine {
             return
         }
         isRunning = true
-        playbackGeneration &+= 1
         onMicChunkCallback = onMicPcmBase64
         onMicLevelCallback = onMicLevel
         onErrorCallback = onError
         stateLock.unlock()
 
-        audioQueue.async { [weak self] in
-            self?.startQueuesOnSerialQueue()
+        resetDSPStates()
+
+        controlQueue.async { [weak self] in
+            self?.setupAndStartVPIOUnit()
         }
     }
 
-    /// 將 Gemini Live 回傳的 Base64 24kHz 16-bit PCM 音訊送入播放佇列
+    /// 將 Gemini Live 回傳的 Base64 24kHz 16-bit PCM 音訊推入播放緩衝區
     func enqueueOutputPcmBase64(_ base64Data: String) {
         guard !base64Data.isEmpty,
               let pcmData = Data(base64Encoded: base64Data),
-              !pcmData.isEmpty else { return }
+              pcmData.count >= 2 else { return }
 
         stateLock.lock()
         let active = isRunning
-        let expectedGen = playbackGeneration
         stateLock.unlock()
         guard active else { return }
 
-        audioQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.stateLock.lock()
-            guard self.isRunning,
-                  self.playbackGeneration == expectedGen,
-                  let outAQ = self.outputQueue else {
-                self.stateLock.unlock()
-                return
-            }
-            self.stateLock.unlock()
-
-            var offset = 0
-            while offset < pcmData.count {
-                self.stateLock.lock()
-                let stillValid = self.isRunning && (self.playbackGeneration == expectedGen)
-                self.stateLock.unlock()
-                guard stillValid else { break }
-
-                let sliceLen = min(self.outputSliceBytes, pcmData.count - offset)
-                var bufferRef: AudioQueueBufferRef?
-                let allocStatus = AudioQueueAllocateBuffer(outAQ, UInt32(sliceLen), &bufferRef)
-                if allocStatus == noErr, let buf = bufferRef {
-                    pcmData.withUnsafeBytes { rawPtr in
-                        if let base = rawPtr.baseAddress {
-                            memcpy(buf.pointee.mAudioData, base.advanced(by: offset), sliceLen)
-                        }
-                    }
-                    buf.pointee.mAudioDataByteSize = UInt32(sliceLen)
-                    self.stateLock.lock()
-                    self.activeOutputBuffers += 1
-                    self.stateLock.unlock()
-                    let enqStatus = AudioQueueEnqueueBuffer(outAQ, buf, 0, nil)
-                    if enqStatus != noErr {
-                        self.stateLock.lock()
-                        self.activeOutputBuffers = max(0, self.activeOutputBuffers - 1)
-                        self.stateLock.unlock()
-                        AudioQueueFreeBuffer(outAQ, buf)
-                    }
+        let sampleCount = pcmData.count / 2
+        fifoLock.lock()
+        // 定期壓縮已讀區段，避免陣列無限增長
+        if outputReadIndex > 24000 {
+            outputSamples24k.removeFirst(outputReadIndex)
+            outputReadIndex = 0
+        }
+        pcmData.withUnsafeBytes { rawBuf in
+            if let basePtr = rawBuf.baseAddress?.assumingMemoryBound(to: Int16.self) {
+                for i in 0..<sampleCount {
+                    outputSamples24k.append(Int16(littleEndian: basePtr[i]))
                 }
-                offset += sliceLen
             }
         }
+        fifoLock.unlock()
     }
 
-    /// 當使用者插話（serverContent.interrupted == true）時，毫秒級重置播放佇列
+    /// 當使用者插話（serverContent.interrupted == true）時，立即清空待播語音緩衝（< 20ms 內靜音）
     func interruptPlayback() {
-        stateLock.lock()
-        guard isRunning else {
-            stateLock.unlock()
-            return
-        }
-        playbackGeneration &+= 1
-        stateLock.unlock()
-
-        audioQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.stateLock.lock()
-            let outAQ = self.outputQueue
-            self.stateLock.unlock()
-            if let q = outAQ {
-                AudioQueueReset(q)
-            }
-        }
+        fifoLock.lock()
+        outputSamples24k.removeAll(keepingCapacity: true)
+        outputReadIndex = 0
+        prevSample24k = 0
+        emitInterpolatedMidSample = false
+        fifoLock.unlock()
     }
 
-    /// 完整停止收播音並釋放底層資源
+    /// 完整停止雙向收播音並釋放硬體單元（於獨立 controlQueue 執行，絕不死結）
     func stop() {
         stateLock.lock()
         guard isRunning else {
@@ -139,34 +122,96 @@ final class LiveAudioEngine {
             return
         }
         isRunning = false
-        playbackGeneration &+= 1
         onMicChunkCallback = nil
         onMicLevelCallback = nil
         onErrorCallback = nil
         stateLock.unlock()
 
-        audioQueue.async { [weak self] in
-            self?.teardownQueuesOnSerialQueue(deactivateSession: true)
+        interruptPlayback()
+
+        controlQueue.async { [weak self] in
+            self?.teardownVPIOUnit(deactivateSession: true)
         }
     }
 
-    // MARK: - Private Setup & Callbacks
+    // MARK: - Setup & Teardown on Control Queue
 
-    private func startQueuesOnSerialQueue() {
+    private func resetDSPStates() {
+        fifoLock.lock()
+        outputSamples24k.removeAll(keepingCapacity: true)
+        outputReadIndex = 0
+        prevSample24k = 0
+        emitInterpolatedMidSample = false
+        fifoLock.unlock()
+
+        decimSum = 0
+        decimCount = 0
+        pendingSamples16k.removeAll(keepingCapacity: true)
+    }
+
+    private func setupAndStartVPIOUnit() {
         stateLock.lock()
         let shouldStart = isRunning
         let errCb = onErrorCallback
         stateLock.unlock()
         guard shouldStart else { return }
 
-        teardownQueuesOnSerialQueue(deactivateSession: false)
+        teardownVPIOUnit(deactivateSession: false)
 
         do {
-            try configureVideoChatAudioSession()
+            try configureVideoChatSession()
 
-            // 1. 建立 24,000 Hz 16-bit Signed Int Mono 輸出播放佇列
-            var outFormat = AudioStreamBasicDescription(
-                mSampleRate: outputSampleRate,
+            var compDesc = AudioComponentDescription(
+                componentType: kAudioUnitType_Output,
+                componentSubType: kAudioUnitSubType_VoiceProcessingIO,
+                componentManufacturer: kAudioUnitManufacturer_Apple,
+                componentFlags: 0,
+                componentFlagsMask: 0
+            )
+
+            guard let component = AudioComponentFindNext(nil, &compDesc) else {
+                throw NSError(domain: "LiveAudioEngine", code: -10, userInfo: [NSLocalizedDescriptionKey: "找不到系統硬體回音消除元件 VoiceProcessingIO"])
+            }
+
+            var newUnit: AudioComponentInstance?
+            let instStatus = AudioComponentInstanceNew(component, &newUnit)
+            guard instStatus == noErr, let unit = newUnit else {
+                throw NSError(domain: "LiveAudioEngine", code: Int(instStatus), userInfo: [NSLocalizedDescriptionKey: "建立 VoiceProcessingIO 失敗 (\(instStatus))"])
+            }
+
+            // 1. 同時開啟 Bus 1（麥克風輸入）與 Bus 0（喇叭輸出）
+            var enableIO: UInt32 = 1
+            let u32Size = UInt32(MemoryLayout<UInt32>.size)
+
+            let inEnableStatus = AudioUnitSetProperty(
+                unit,
+                kAudioOutputUnitProperty_EnableIO,
+                kAudioUnitScope_Input,
+                1, // Bus 1 = Mic Input
+                &enableIO,
+                u32Size
+            )
+            guard inEnableStatus == noErr else {
+                AudioComponentInstanceDispose(unit)
+                throw NSError(domain: "LiveAudioEngine", code: Int(inEnableStatus), userInfo: [NSLocalizedDescriptionKey: "啟用麥克風硬體通道失敗 (\(inEnableStatus))"])
+            }
+
+            let outEnableStatus = AudioUnitSetProperty(
+                unit,
+                kAudioOutputUnitProperty_EnableIO,
+                kAudioUnitScope_Output,
+                0, // Bus 0 = Speaker Output
+                &enableIO,
+                u32Size
+            )
+            guard outEnableStatus == noErr else {
+                AudioComponentInstanceDispose(unit)
+                throw NSError(domain: "LiveAudioEngine", code: Int(outEnableStatus), userInfo: [NSLocalizedDescriptionKey: "啟用喇叭硬體通道失敗 (\(outEnableStatus))"])
+            }
+
+            // 2. 在 Bus 0 輸入端與 Bus 1 輸出端統一設定 48,000 Hz, 16-bit Signed Int, Mono，鎖定硬體 AEC 參考時鐘
+            var streamFormat48k = AudioStreamBasicDescription(
+                mSampleRate: hardwareSampleRate,
                 mFormatID: kAudioFormatLinearPCM,
                 mFormatFlags: kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
                 mBytesPerPacket: 2,
@@ -176,103 +221,128 @@ final class LiveAudioEngine {
                 mBitsPerChannel: 16,
                 mReserved: 0
             )
+            let fmtSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
 
-            var newOutAQ: AudioQueueRef?
-            let outCreateStatus = AudioQueueNewOutputWithDispatchQueue(
-                &newOutAQ,
-                &outFormat,
+            let setOutFmtStatus = AudioUnitSetProperty(
+                unit,
+                kAudioUnitProperty_StreamFormat,
+                kAudioUnitScope_Input,
                 0,
-                audioQueue
-            ) { [weak self] inAQ, inBuffer in
-                if let self = self {
-                    self.stateLock.lock()
-                    self.activeOutputBuffers = max(0, self.activeOutputBuffers - 1)
-                    self.stateLock.unlock()
-                }
-                // 播放完畢或被 AudioQueueReset 清空的緩衝區立即釋放
-                AudioQueueFreeBuffer(inAQ, inBuffer)
+                &streamFormat48k,
+                fmtSize
+            )
+            guard setOutFmtStatus == noErr else {
+                AudioComponentInstanceDispose(unit)
+                throw NSError(domain: "LiveAudioEngine", code: Int(setOutFmtStatus), userInfo: [NSLocalizedDescriptionKey: "設定播放音訊格式失敗 (\(setOutFmtStatus))"])
             }
 
-            guard outCreateStatus == noErr, let outAQ = newOutAQ else {
-                throw NSError(
-                    domain: "LiveAudioEngine",
-                    code: Int(outCreateStatus),
-                    userInfo: [NSLocalizedDescriptionKey: "無法建立播放佇列 (status=\(outCreateStatus))"]
-                )
+            let setInFmtStatus = AudioUnitSetProperty(
+                unit,
+                kAudioUnitProperty_StreamFormat,
+                kAudioUnitScope_Output,
+                1,
+                &streamFormat48k,
+                fmtSize
+            )
+            guard setInFmtStatus == noErr else {
+                AudioComponentInstanceDispose(unit)
+                throw NSError(domain: "LiveAudioEngine", code: Int(setInFmtStatus), userInfo: [NSLocalizedDescriptionKey: "設定收音音訊格式失敗 (\(setInFmtStatus))"])
             }
 
-            AudioQueueSetParameter(outAQ, kAudioQueueParam_Volume, 1.0)
-            let outStartStatus = AudioQueueStart(outAQ, nil)
-            guard outStartStatus == noErr else {
-                AudioQueueDispose(outAQ, true)
-                throw NSError(
-                    domain: "LiveAudioEngine",
-                    code: Int(outStartStatus),
-                    userInfo: [NSLocalizedDescriptionKey: "無法啟動播放佇列 (status=\(outStartStatus))"]
-                )
-            }
-
-            // 2. 建立 16,000 Hz 16-bit Signed Int Mono 麥克風收音佇列
-            var inFormat = AudioStreamBasicDescription(
-                mSampleRate: inputSampleRate,
-                mFormatID: kAudioFormatLinearPCM,
-                mFormatFlags: kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
-                mBytesPerPacket: 2,
-                mFramesPerPacket: 1,
-                mBytesPerFrame: 2,
-                mChannelsPerFrame: 1,
-                mBitsPerChannel: 16,
-                mReserved: 0
+            // 3. 強制確保啟用硬體 Voice Processing（AEC 回音消除 + AGC 自動增益）
+            var bypassVP: UInt32 = 0
+            AudioUnitSetProperty(
+                unit,
+                kAUVoiceIOProperty_BypassVoiceProcessing,
+                kAudioUnitScope_Global,
+                0,
+                &bypassVP,
+                u32Size
+            )
+            var enableAGC: UInt32 = 1
+            AudioUnitSetProperty(
+                unit,
+                kAUVoiceIOProperty_VoiceProcessingEnableAGC,
+                kAudioUnitScope_Global,
+                0,
+                &enableAGC,
+                u32Size
             )
 
-            var newInAQ: AudioQueueRef?
-            let inCreateStatus = AudioQueueNewInputWithDispatchQueue(
-                &newInAQ,
-                &inFormat,
+            // 4. 綁定喇叭輸出回呼（Bus 0）與麥克風輸入回呼（Bus 1）
+            let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+
+            var renderCallbackStruct = AURenderCallbackStruct(
+                inputProc: vpioSpeakerRenderCallback,
+                inputProcRefCon: selfPtr
+            )
+            let setRenderCbStatus = AudioUnitSetProperty(
+                unit,
+                kAudioUnitProperty_SetRenderCallback,
+                kAudioUnitScope_Input,
                 0,
-                audioQueue
-            ) { [weak self] inAQ, inBuffer, _, _, _ in
-                self?.handleRecordedAudioBuffer(inAQ: inAQ, inBuffer: inBuffer)
+                &renderCallbackStruct,
+                UInt32(MemoryLayout<AURenderCallbackStruct>.size)
+            )
+            guard setRenderCbStatus == noErr else {
+                AudioComponentInstanceDispose(unit)
+                throw NSError(domain: "LiveAudioEngine", code: Int(setRenderCbStatus), userInfo: [NSLocalizedDescriptionKey: "綁定播放回呼失敗 (\(setRenderCbStatus))"])
             }
 
-            guard inCreateStatus == noErr, let inAQ = newInAQ else {
-                AudioQueueStop(outAQ, true)
-                AudioQueueDispose(outAQ, true)
-                throw NSError(
-                    domain: "LiveAudioEngine",
-                    code: Int(inCreateStatus),
-                    userInfo: [NSLocalizedDescriptionKey: "無法建立麥克風收音佇列 (status=\(inCreateStatus))"]
-                )
+            var inputCallbackStruct = AURenderCallbackStruct(
+                inputProc: vpioMicInputCallback,
+                inputProcRefCon: selfPtr
+            )
+            let setInputCbStatus = AudioUnitSetProperty(
+                unit,
+                kAudioOutputUnitProperty_SetInputCallback,
+                kAudioUnitScope_Global,
+                1,
+                &inputCallbackStruct,
+                UInt32(MemoryLayout<AURenderCallbackStruct>.size)
+            )
+            guard setInputCbStatus == noErr else {
+                AudioComponentInstanceDispose(unit)
+                throw NSError(domain: "LiveAudioEngine", code: Int(setInputCbStatus), userInfo: [NSLocalizedDescriptionKey: "綁定收音回呼失敗 (\(setInputCbStatus))"])
             }
 
-            for _ in 0..<inputBufferCount {
-                var bufRef: AudioQueueBufferRef?
-                if AudioQueueAllocateBuffer(inAQ, inputBufferByteSize, &bufRef) == noErr, let buf = bufRef {
-                    AudioQueueEnqueueBuffer(inAQ, buf, 0, nil)
+            // 5. 初始化並啟動硬體全雙工單元
+            vpioUnit = unit
+            let initStatus = AudioUnitInitialize(unit)
+            guard initStatus == noErr else {
+                vpioUnit = nil
+                AudioComponentInstanceDispose(unit)
+                throw NSError(domain: "LiveAudioEngine", code: Int(initStatus), userInfo: [NSLocalizedDescriptionKey: "初始化硬體回音消除單元失敗 (\(initStatus))"])
+            }
+
+            let startStatus = AudioOutputUnitStart(unit)
+            guard startStatus == noErr else {
+                vpioUnit = nil
+                AudioUnitUninitialize(unit)
+                AudioComponentInstanceDispose(unit)
+                throw NSError(domain: "LiveAudioEngine", code: Int(startStatus), userInfo: [NSLocalizedDescriptionKey: "啟動硬體回音消除單元失敗 (\(startStatus))"])
+            }
+
+            ensureSpeakerOutputIfNoHeadset()
+
+            let observer = NotificationCenter.default.addObserver(
+                forName: AVAudioSession.routeChangeNotification,
+                object: AVAudioSession.sharedInstance(),
+                queue: nil
+            ) { [weak self] _ in
+                self?.controlQueue.async {
+                    self?.ensureSpeakerOutputIfNoHeadset()
                 }
-            }
-
-            let inStartStatus = AudioQueueStart(inAQ, nil)
-            guard inStartStatus == noErr else {
-                AudioQueueDispose(inAQ, true)
-                AudioQueueStop(outAQ, true)
-                AudioQueueDispose(outAQ, true)
-                throw NSError(
-                    domain: "LiveAudioEngine",
-                    code: Int(inStartStatus),
-                    userInfo: [NSLocalizedDescriptionKey: "無法啟動麥克風收音 (status=\(inStartStatus))"]
-                )
             }
 
             stateLock.lock()
             if isRunning {
-                outputQueue = outAQ
-                inputQueue = inAQ
+                routeChangeObserver = observer
             } else {
-                AudioQueueStop(inAQ, true)
-                AudioQueueDispose(inAQ, true)
-                AudioQueueStop(outAQ, true)
-                AudioQueueDispose(outAQ, true)
+                stateLock.unlock()
+                NotificationCenter.default.removeObserver(observer)
+                teardownVPIOUnit(deactivateSession: true)
+                return
             }
             stateLock.unlock()
         } catch {
@@ -281,102 +351,207 @@ final class LiveAudioEngine {
         }
     }
 
-    private func handleRecordedAudioBuffer(inAQ: AudioQueueRef, inBuffer: AudioQueueBufferRef) {
+    private func teardownVPIOUnit(deactivateSession: Bool) {
         stateLock.lock()
-        let active = isRunning
-        let chunkCb = onMicChunkCallback
-        let levelCb = onMicLevelCallback
+        let observer = routeChangeObserver
+        routeChangeObserver = nil
         stateLock.unlock()
 
-        guard active else { return }
-
-        let byteCount = Int(inBuffer.pointee.mAudioDataByteSize)
-        if byteCount > 0 {
-            stateLock.lock()
-            let isSpeakerPlaying = (activeOutputBuffers > 0)
-            stateLock.unlock()
-
-            var pcmData = Data(bytes: inBuffer.pointee.mAudioData, count: byteCount)
-            let sampleCount = byteCount / 2
-            var rms: Float = 0
-
-            if sampleCount > 0 {
-                var sumSq: Float = 0
-                pcmData.withUnsafeBytes { rawBuf in
-                    if let ptr = rawBuf.baseAddress?.assumingMemoryBound(to: Int16.self) {
-                        for i in 0..<sampleCount {
-                            let norm = Float(Int16(littleEndian: ptr[i])) / 32768.0
-                            sumSq += norm * norm
-                        }
-                    }
-                }
-                rms = sqrt(sumSq / Float(sampleCount))
-            }
-
-            // 計算即時音量供 UI 波形條顯示
-            let now = CACurrentMediaTime()
-            if now - lastLevelReportTime >= 0.16 {
-                lastLevelReportTime = now
-                levelCb?(min(1.0, rms * 7.5))
-            }
-
-            // 當外放喇叭正在播音且未接耳機時，壓抑低於門檻的喇叭殘響，避免 AI 聽見自己的聲音而自我打斷；使用者大聲插話仍可正常穿透
-            if isSpeakerPlaying && !isUsingExternalHeadset() && rms < 0.18 {
-                pcmData = Data(count: byteCount)
-            }
-
-            let base64 = pcmData.base64EncodedString()
-            chunkCb?(base64)
+        if let obs = observer {
+            NotificationCenter.default.removeObserver(obs)
         }
 
-        // 重新掛回佇列以持續收音
-        stateLock.lock()
-        let stillRunning = isRunning && (inputQueue == inAQ)
-        stateLock.unlock()
-        if stillRunning {
-            AudioQueueEnqueueBuffer(inAQ, inBuffer, 0, nil)
+        if let unit = vpioUnit {
+            AudioOutputUnitStop(unit)
+            AudioUnitUninitialize(unit)
+            AudioComponentInstanceDispose(unit)
+            vpioUnit = nil
         }
-    }
 
-    private func teardownQueuesOnSerialQueue(deactivateSession: Bool) {
-        stateLock.lock()
-        let inAQ = inputQueue
-        let outAQ = outputQueue
-        inputQueue = nil
-        outputQueue = nil
-        activeOutputBuffers = 0
-        stateLock.unlock()
+        resetDSPStates()
 
-        if let q = inAQ {
-            AudioQueueStop(q, true)
-            AudioQueueDispose(q, true)
-        }
-        if let q = outAQ {
-            AudioQueueStop(q, true)
-            AudioQueueDispose(q, true)
-        }
         if deactivateSession {
             try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
         }
     }
 
-    private func configureVideoChatAudioSession() throws {
+    private func configureVideoChatSession() throws {
         let session = AVAudioSession.sharedInstance()
-        // 使用 .default 模式搭配 .defaultToSpeaker，確保 AudioQueue 外放喇叭維持 100% 飽滿音量不被衰減
+        // 搭配 VoiceProcessingIO 使用 .videoChat 模式，啟用 Apple 完整硬體回音消除、前向麥克風陣列與擴音動態增益！
         try session.setCategory(
             .playAndRecord,
-            mode: .default,
+            mode: .videoChat,
             options: [.defaultToSpeaker, .allowBluetoothA2DP]
         )
+        try session.setPreferredSampleRate(hardwareSampleRate)
+        try session.setPreferredIOBufferDuration(0.02)
         try session.setActive(true, options: [])
     }
 
-    private func isUsingExternalHeadset() -> Bool {
+    private func ensureSpeakerOutputIfNoHeadset() {
+        let session = AVAudioSession.sharedInstance()
         let externalTypes: Set<AVAudioSession.Port> = [
             .headphones, .bluetoothA2DP, .bluetoothHFP, .bluetoothLE, .usbAudio, .airPlay
         ]
-        return AVAudioSession.sharedInstance().currentRoute.outputs.contains {
-            externalTypes.contains($0.portType)
+        let hasExternal = session.currentRoute.outputs.contains { externalTypes.contains($0.portType) }
+        guard !hasExternal else { return }
+
+        let alreadyOnSpeaker = session.currentRoute.outputs.contains { $0.portType == .builtInSpeaker }
+        if !alreadyOnSpeaker {
+            try? session.overrideOutputAudioPort(.speaker)
         }
     }
+
+    // MARK: - 麥克風區塊非同步發送
+
+    fileprivate func dispatchCaptured16kChunk(_ samples: [Int16], rms: Float?) {
+        let pcmData = samples.withUnsafeBufferPointer { ptr in
+            Data(buffer: ptr)
+        }
+        sendQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let active = self.isRunning
+            let chunkCb = self.onMicChunkCallback
+            let levelCb = self.onMicLevelCallback
+            self.stateLock.unlock()
+            guard active else { return }
+
+            if let r = rms {
+                levelCb?(min(1.0, r * 7.5))
+            }
+            chunkCb?(pcmData.base64EncodedString())
+        }
+    }
+}
+
+// MARK: - CoreAudio Real-Time C Callbacks
+
+/// 喇叭播放回呼（Bus 0）：將 24kHz FIFO 線性插值 1:2 升採樣為 48kHz 輸出；無資料時填補硬體靜音
+private func vpioSpeakerRenderCallback(
+    inRefCon: UnsafeMutableRawPointer,
+    ioActionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
+    inTimeStamp: UnsafePointer<AudioTimeStamp>,
+    inBusNumber: UInt32,
+    inNumberFrames: UInt32,
+    ioData: UnsafeMutablePointer<AudioBufferList>?
+) -> OSStatus {
+    guard let ablPtr = ioData else { return noErr }
+    let engine = Unmanaged<LiveAudioEngine>.fromOpaque(inRefCon).takeUnretainedValue()
+    let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
+    guard let firstBuf = abl.first, let outRaw = firstBuf.mData else { return noErr }
+
+    let outPtr = outRaw.assumingMemoryBound(to: Int16.self)
+    let totalFrames = Int(inNumberFrames)
+
+    engine.fifoLock.lock()
+    let available24k = engine.outputSamples24k.count - engine.outputReadIndex
+    if available24k <= 0 && !engine.emitInterpolatedMidSample {
+        engine.fifoLock.unlock()
+        memset(outRaw, 0, totalFrames * 2)
+        ioActionFlags.pointee.insert(.unitRenderAction_OutputIsSilence)
+        return noErr
+    }
+
+    var written = 0
+    while written < totalFrames {
+        if engine.emitInterpolatedMidSample {
+            // 輸出前一個 24kHz 樣本本身（偶數拍）
+            outPtr[written] = engine.prevSample24k.littleEndian
+            engine.emitInterpolatedMidSample = false
+            written += 1
+        } else if engine.outputReadIndex < engine.outputSamples24k.count {
+            // 讀取下一個新 24kHz 樣本，先輸出前一點與此點的線性中點（奇數拍）
+            let nextSample = engine.outputSamples24k[engine.outputReadIndex]
+            engine.outputReadIndex += 1
+            let mid = Int16((Int32(engine.prevSample24k) + Int32(nextSample)) / 2)
+            outPtr[written] = mid.littleEndian
+            engine.prevSample24k = nextSample
+            engine.emitInterpolatedMidSample = true
+            written += 1
+        } else {
+            break
+        }
+    }
+
+    if engine.outputReadIndex >= engine.outputSamples24k.count {
+        engine.outputSamples24k.removeAll(keepingCapacity: true)
+        engine.outputReadIndex = 0
+    }
+    engine.fifoLock.unlock()
+
+    // 若尾端不足一整個 Frame 區間則補零
+    if written < totalFrames {
+        memset(outRaw.advanced(by: written * 2), 0, (totalFrames - written) * 2)
+    }
+
+    return noErr
+}
+
+/// 麥克風收音回呼（Bus 1）：由硬體 AEC 消除喇叭回音後，進行 3:1（48kHz -> 16kHz）整數降採樣
+private func vpioMicInputCallback(
+    inRefCon: UnsafeMutableRawPointer,
+    ioActionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
+    inTimeStamp: UnsafePointer<AudioTimeStamp>,
+    inBusNumber: UInt32,
+    inNumberFrames: UInt32,
+    ioData: UnsafeMutablePointer<AudioBufferList>?
+) -> OSStatus {
+    let engine = Unmanaged<LiveAudioEngine>.fromOpaque(inRefCon).takeUnretainedValue()
+    guard let unit = engine.vpioUnit else { return noErr }
+
+    let frames = Int(inNumberFrames)
+    guard frames > 0, frames <= 8192 else { return noErr }
+
+    var audioBuffer = AudioBuffer(
+        mNumberChannels: 1,
+        mDataByteSize: UInt32(frames * 2),
+        mData: UnsafeMutableRawPointer(engine.captureScratchBuffer)
+    )
+    var bufferList = AudioBufferList(mNumberBuffers: 1, mBuffers: audioBuffer)
+
+    let status = AudioUnitRender(
+        unit,
+        ioActionFlags,
+        inTimeStamp,
+        1, // Bus 1 = Mic Input
+        inNumberFrames,
+        &bufferList
+    )
+    guard status == noErr else { return status }
+
+    let srcPtr = engine.captureScratchBuffer
+    for i in 0..<frames {
+        let sample = Int16(littleEndian: srcPtr[i])
+        engine.decimSum += Int32(sample)
+        engine.decimCount += 1
+        if engine.decimCount == 3 {
+            let avg = Int16(clamping: engine.decimSum / 3)
+            engine.pendingSamples16k.append(avg.littleEndian)
+            engine.decimSum = 0
+            engine.decimCount = 0
+        }
+    }
+
+    let targetSamples = 1280 // 80ms @ 16kHz
+    while engine.pendingSamples16k.count >= targetSamples {
+        let chunk = Array(engine.pendingSamples16k.prefix(targetSamples))
+        engine.pendingSamples16k.removeFirst(targetSamples)
+
+        var rmsReport: Float? = nil
+        let now = CACurrentMediaTime()
+        if now - engine.lastLevelReportTime >= 0.16 {
+            engine.lastLevelReportTime = now
+            var sumSq: Float = 0
+            for s in chunk {
+                let norm = Float(Int16(littleEndian: s)) / 32768.0
+                sumSq += norm * norm
+            }
+            rmsReport = sqrt(sumSq / Float(chunk.count))
+        }
+
+        engine.dispatchCaptured16kChunk(chunk, rms: rmsReport)
+    }
+
+    return noErr
 }

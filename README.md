@@ -1,6 +1,6 @@
 # Gemini Live 即時語音視覺助手 (iOS)
 
-這是依照 `gemini-live-android` 規格打造的原生 iOS 版本（**Swift + SwiftUI + AVAudioEngine + AVCaptureSession + URLSessionWebSocketTask**），無任何第三方套件相依，直接以 Xcode 開啟即可編譯部署至 iPhone / iPad。
+這是依照 `gemini-live-android` 規格打造的原生 iOS 版本（**Swift + SwiftUI + CoreAudio VoiceProcessingIO AudioUnit + AVCaptureSession + URLSessionWebSocketTask**），無任何第三方套件相依，直接以 Xcode 開啟即可編譯部署至 iPhone / iPad。
 
 ## 功能一覽（與 Android 版 1:1 對齊）
 
@@ -8,7 +8,7 @@
    - 於上方設定區輸入 Google AI Studio 產生的 API Key（支援眼睛圖示顯示／隱藏，自動存於本機 `UserDefaults`）。
    - 支援預設音色挑選（`Puck`、`Aoede`、`Kore`、`Zephyr`、`Charon`）與模型切換（預設 `gemini-4-live`，附 `gemini-2.5-flash-native-audio-preview-12-2025` 備援）。
 2. **麥克風 ＋ 前置鏡頭即時串流（硬體回音消除）**：
-   - **雙向語音引擎（`LiveAudioEngine`）**：使用 `AVAudioSession`（`.playAndRecord` + `.voiceChat` + `.defaultToSpeaker`）搭配 `AVAudioEngine` 原生硬體級 `setVoiceProcessingEnabled(true)`（`VoiceProcessingIO` AEC），外放喇叭音量飽滿穩定且不會回音自我打斷；支援即時 `16kHz Int16 PCM` 收音降採樣與 `24kHz PCM` 播放，插話打斷時瞬間清空播放緩衝。
+   - **雙向語音引擎（`LiveAudioEngine`）**：直接驅動 CoreAudio `kAudioUnitSubType_VoiceProcessingIO` 全雙工硬體回音消除單元（搭配 `AVAudioSession` `.playAndRecord` + `.videoChat`），外放喇叭音量飽滿穩定且不會回音自我打斷；支援即時 `48kHz -> 16kHz Int16 PCM` 收音降採樣與 `24kHz -> 48kHz PCM` 插值播放，插話打斷時瞬間清空播放緩衝，且獨立 `controlQueue` 確保反覆關閉與切換音色不死結。
    - **前置鏡頭（`FrontCameraManager`）**：畫面左上顯示即時前置相機預覽，對話開啟期間以 `1 FPS` 自動縮放壓縮為 JPEG Base64 傳送至 Gemini Live。
 3. **「開始 ↔ 關閉」單鍵切換**：
    - 待機時顯示 **「開始」**；按下開啟對話後立即變為紅色 **「關閉」**；按下 **「關閉」** 即斷開對話並變回 **「開始」**。
@@ -26,7 +26,7 @@
   - `Info.plist`：麥克風（`NSMicrophoneUsageDescription`）、相機（`NSCameraUsageDescription`）權限說明與直向鎖定。
   - `Models/ChatModels.swift`：對話訊息、連線狀態、音色與模型結構。
   - `Data/MemoryStore.swift`：API Key、`newHandle` 效期控管、長期記憶與歷史對話原子化存取。
-  - `Media/LiveAudioEngine.swift`：`AVAudioEngine` 硬體 AEC、16kHz 收音轉換與 24kHz 播放佇列。
+  - `Media/LiveAudioEngine.swift`：CoreAudio `VoiceProcessingIO` 硬體 AEC 全雙工音訊單元、16kHz 收音轉換與 24kHz 播放佇列。
   - `Media/FrontCameraManager.swift`：`AVCaptureSession` 前置鏡頭預覽與 1 FPS JPEG 擷取。
   - `Network/GeminiLiveClient.swift`：`URLSessionWebSocketTask` `v1beta BidiGenerateContent` 雙向串流用戶端。
   - `UI/MainViewModel.swift` & `UI/MainScreen.swift`：SwiftUI 狀態管理與操作介面。
